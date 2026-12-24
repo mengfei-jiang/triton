@@ -171,6 +171,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
   tt.func public @async_copy_local_to_global_basic(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32},
                                                    %arg1: !ttg.memdesc<32x32xf32, #shared, #smem, mutable>) {
     %1 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<32x32x!tt.ptr<f32>, #blocked>
+    // A single wait for earlier DS writes to LDS precedes the stores.
+    // CHECK: llvm.call_intrinsic "llvm.amdgcn.s.wait.dscnt"
+    // CHECK-NOT: llvm.amdgcn.s.wait.dscnt
     // Each thread stores 8 elements with 32-bit stores
     // CHECK-COUNT-8: llvm.amdgcn.global.store.async.from.lds.b32
     // CHECK-NOT: llvm.amdgcn.global.store.async.from.lds

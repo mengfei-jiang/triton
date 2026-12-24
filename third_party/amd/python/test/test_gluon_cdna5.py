@@ -2349,6 +2349,54 @@ def test_runtime_tensor_load_and_store_multi_cta(M, N, BLOCK_M, BLOCK_N, NUM_WAR
 
 
 @gluon.jit
+def lds_staged_transpose_store_kernel(x_ptr, y_ptr, M, N,  #
+                                      BLOCK_M: ttgl.constexpr, BLOCK_N: ttgl.constexpr,
+                                      USE_TDM_STORE: ttgl.constexpr):
+    num_warps: ttgl.constexpr = ttgl.num_warps()
+    layout: ttgl.constexpr = ttgl.BlockedLayout([1, 8], [4, 8], [num_warps, 1], [1, 0])
+    smem_layout: ttgl.constexpr = ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    idx_m = ttgl.program_id(axis=0) * BLOCK_M
+    idx_n = ttgl.program_id(axis=1) * BLOCK_N
+
+    offs_m = idx_m + ttgl.arange(0, BLOCK_M, layout=ttgl.SliceLayout(1, layout))
+    offs_n = idx_n + ttgl.arange(0, BLOCK_N, layout=ttgl.SliceLayout(0, layout))
+    x = ttgl.load(x_ptr + offs_m[:, None] * N + offs_n[None, :])
+
+    # Write the tile transposed into LDS through the wave's own DS stores; the
+    # async store below then reads LDS outside the wave's DS ordering.
+    y_buffer = ttgl.allocate_shared_memory(x.dtype, [BLOCK_N, BLOCK_M], smem_layout)
+    y_buffer.permute([1, 0]).store(x)
+
+    if USE_TDM_STORE:
+        y_desc = ttgl.amd.cdna5.tdm.make_tensor_descriptor(base=y_ptr, shape=(N, M), strides=(M, 1),
+                                                           block_shape=(BLOCK_N, BLOCK_M), layout=smem_layout)
+        ttgl.amd.cdna5.tdm.async_store(y_desc, [idx_n, idx_m], y_buffer)
+        ttgl.amd.cdna5.tdm.async_wait(0)
+    else:
+        offs_yn = idx_n + ttgl.arange(0, BLOCK_N, layout=ttgl.SliceLayout(1, layout))
+        offs_ym = idx_m + ttgl.arange(0, BLOCK_M, layout=ttgl.SliceLayout(0, layout))
+        ttgl.amd.cdna5.async_copy.shared_to_global(y_ptr + offs_yn[:, None] * M + offs_ym[None, :], y_buffer)
+        ttgl.amd.cdna5.async_copy.commit_group()
+        ttgl.amd.cdna5.async_copy.wait_group(0)
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
+@pytest.mark.parametrize("USE_TDM_STORE", [True, False])
+@pytest.mark.parametrize("BLOCK_M,BLOCK_N", [(32, 32), (64, 64), (128, 64)])
+@pytest.mark.parametrize("NUM_WARPS", [1, 4])
+def test_runtime_lds_staged_async_store(BLOCK_M, BLOCK_N, NUM_WARPS, USE_TDM_STORE):
+    # A single-warp kernel synchronizes LDS with a wave barrier, so the async
+    # store itself must wait for the preceding DS writes to complete.
+    torch.manual_seed(0)
+    M, N = 1024, 1024
+    x = torch.randn((M, N), dtype=torch.float16, device="cuda")
+    y = torch.full((N, M), float("nan"), dtype=torch.float16, device="cuda")
+    grid = (M // BLOCK_M, N // BLOCK_N)
+    lds_staged_transpose_store_kernel[grid](x, y, M, N, BLOCK_M, BLOCK_N, USE_TDM_STORE, num_warps=NUM_WARPS)
+    assert torch.equal(y, x.T)
+
+
+@gluon.jit
 def partitioned_tdm_multi_cta_copy_kernel(a_ptr, b_ptr, M, N,  #
                                           BLOCK_M: ttgl.constexpr, BLOCK_N: ttgl.constexpr,  #
                                           block_layout: ttgl.constexpr, smem_layout: ttgl.constexpr,

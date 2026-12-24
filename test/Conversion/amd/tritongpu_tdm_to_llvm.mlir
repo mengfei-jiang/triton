@@ -47,6 +47,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     %1 = ttg.local_alloc : () -> !ttg.memdesc<64x64xf16, #shared, #smem, mutable>
     %2 = arith.constant dense<0.000000e+00> : tensor<64x64xf16, #blocked>
     ttg.local_store %2, %1 : tensor<64x64xf16, #blocked> -> !ttg.memdesc<64x64xf16, #shared, #smem, mutable>
+    // The DS writes of the local_store must complete before the TDM engine
+    // reads LDS.
+    // CHECK: llvm.call_intrinsic "llvm.amdgcn.s.wait.dscnt"
     // The descriptor is built as two vectors (<4xi32> + <8xi32>) via a
     // sequence of insertelement / extractelement ops; just check the final
     // intrinsic call gets the right operand types.
@@ -335,6 +338,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %row_indices: tensor<256xi32, #idx>
   ) {
     amdg.async_tdm_scatter %tensorDesc[%row_indices] from %memDesc : tensor<256xi32, #idx>, !ttg.memdesc<256x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<256x128xf16>
+    // CHECK: llvm.call_intrinsic "llvm.amdgcn.s.wait.dscnt"
     // CHECK-COUNT-4: "llvm.amdgcn.tensor.store.from.lds"({{.+}}) : (vector<4xi32>, vector<8xi32>, vector<4xi32>, vector<4xi32>, vector<8xi32>, i32) -> ()
     // CHECK-NOT: "llvm.amdgcn.tensor.store.from.lds"
     tt.return

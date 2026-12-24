@@ -34,6 +34,16 @@ using triton::amdgpu::ISAFamily;
 
 namespace {
 
+// An async transfer from LDS (TDM store/scatter, async store from LDS) reads
+// its source outside the issuing wave's LDS ordering, so the wave's earlier LDS
+// writes must complete before it is issued. A workgroup barrier already waits
+// for them, but the wave-level sync used with a single warp does not.
+void waitForLDSWrites(RewriterBase &rewriter, Location loc) {
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  LLVM::createLLVMIntrinsicCallOp(rewriter, loc, "llvm.amdgcn.s.wait.dscnt",
+                                  {}, {b.i16_val(0)});
+}
+
 Value emitCtaMulticastMaskIfSupported(RewriterBase &rewriter, Location loc,
                                       const AMD::TargetInfo &targetInfo,
                                       const LinearLayout &layout,
@@ -1378,6 +1388,7 @@ struct AsyncCopyLocalToGlobalOpConversion
       return {};
     };
 
+    waitForLDSWrites(rewriter, loc);
     auto res = lowerDirectLDSAsyncCopy(rewriter, loc, dstTy, srcTy, storeVals,
                                        llSrc, resElemTy, vec,
                                        /*isLoad=*/false, emitGlobalStoreLds);
@@ -1660,6 +1671,7 @@ struct AsyncTDMCopyLocalToGlobalOpConversion
 
     // Placeholder: the copy inherits pred from the descriptor.
     Value pred = arith::ConstantIntOp::create(rewriter, loc, 1, 32);
+    waitForLDSWrites(rewriter, loc);
     mlir::LLVM::AMD::emitTDMLoadStore(
         rewriter, loc, getTypeConverter(), desc, shapePerCTA, numWarps,
         padInterval, padAmount, offset, srcPtrs, pred,
@@ -1751,6 +1763,7 @@ struct AsyncTDMScatterOpConversion
     auto ctaId = targetInfo.getClusterCTAId(rewriter, loc);
     int numWarps = triton::gpu::lookupNumWarps(op);
 
+    waitForLDSWrites(rewriter, loc);
     if (failed(mlir::LLVM::AMD::emitTDMGatherScatter(
             rewriter, loc, getTypeConverter(), desc, shapePerCTA, padInterval,
             padAmount, srcPtrs, /*multicastMask=*/{}, elementType, barrierPtr,
